@@ -34,7 +34,7 @@ export function review(source: string): Item[] {
   const items: Item[] = [];
   const add = (part: Partial<Item>) => items.push({ ...blank(), ...part });
   const lines = source
-    .split(/(?<=[.!?;])\s+|[\n]+/)
+    .split(/(?<=[.!?;])\s+|\n\s*\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
   for (const quote of lines) {
@@ -193,7 +193,8 @@ function priority(i: Item) {
 // Apply after extraction, before user edits. Keep each original sentence as evidence.
 export function reconcile(source: string, rows: Item[]): Item[] {
   let result = [...rows];
-  const lines = source.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+  const lines = source.split(/(?<=[.!?])\s+|\n\s*\n+/).map(s => s.trim()).filter(Boolean);
+  result = expandTasks(lines, result);
   function issue(quote: string, text: string, question: string, ratings: number[], topic: RegExp) {
     result = result.filter(i => {
       if (i.task) return true;
@@ -207,7 +208,7 @@ export function reconcile(source: string, rows: Item[]): Item[] {
     if (money.length === 2 && /\bbudget\b/i.test(line) &&
         !/\b(k|lakh|crore|million|monthly|annual|per|remaining)\b/i.test(line)) {
       const [a,b] = money;
-      const between = line.slice(a.index! + a[0].length, b.index);
+      const between = line.slice(a.index! + a[0].length, b.index).replace(/\s+/g, " ");
       if (a[1].toUpperCase() === b[1].toUpperCase() &&
           Number(a[2].replaceAll(",","")) > Number(b[2].replaceAll(",","")) &&
           /\bbudget\b/i.test(line.slice(0,a.index)) &&
@@ -218,11 +219,60 @@ export function reconcile(source: string, rows: Item[]): Item[] {
       }
     }
     const target = line.match(/\bwithin\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:business\s+)?(?:days?|weeks?|months?)\b/i);
-    if (target && /\bno (?:strict|fixed|firm|hard) deadline\b/i.test(line)) {
+    if (target && /\bno\s+(?:strict|fixed|firm|hard)\s+deadline\b/i.test(line)) {
       issue(line, `Target of ${target[0].replace(/^within\s+/i,"")} with no firm deadline`,
         `You’d like delivery ${target[0]}. How much flexibility is there if we need more time?`,
         [3,2,3,5], /deadline|timeline|timeframe|delivery (date|target)|launch (date|target)|schedule|\b(?:days?|weeks?|months?)\b/i);
     }
   }
   return result;
+}
+
+// Only split lists when every clause starts with a recognised action.
+function expandTasks(lines: string[], rows: Item[]): Item[] {
+  const task = (text: string, quote: string): Item => ({
+    ...blank(), status: "Confirmed", task: true, text, quote,
+  });
+  const clean = (s: string) => s.replace(/\s+/g, " ").trim();
+  const cod = /\b(?:cash[ -]on[ -]delivery|COD)\b/i;
+  const store = lines.find(q =>
+    /\b(?:build|create|develop|need) an? online store[.!]?$/i.test(clean(q)) &&
+    !/\b(?:not|never|might|maybe|could|if|don't|later)\b/i.test(q));
+  for (const quote of lines) {
+    const line = clean(quote);
+    if (/^(?:cash[ -]on[ -]delivery|COD) is (?:definitely )?(?:required|mandatory|essential)[.!]?$/i.test(line)
+        && !lines.some(q => cod.test(q) && /\b(?:not|no|exclude|optional|without|never)\b/i.test(q))) {
+      rows = rows.filter(i => !(i.quote && quote.includes(i.quote) &&
+        (cod.test(i.text) || i.text === "Context to check")));
+      if (!rows.some(i => i.task && cod.test(i.text)))
+        rows.push(task("Support cash on delivery.", quote));
+    }
+    const list = line.match(/^(?:(?:we|i) need (customers|users|visitors|members|admins) to |(customers|users|visitors|members|admins) (?:must|should) (?:be able to )?)(.+?)[.!]?$/i);
+    if (!list || /\b(?:if|or|optional|maybe|later|not|without|except|might|instead|unless|only)\b|\?/i.test(line)) continue;
+    const actions = list[3].trim().split(/,\s*(?:and\s+)?|\s+and\s+/i);
+    if (actions.length < 2 || !actions.every(a =>
+      /^(browse|add|create|track|view|edit|delete|save|download|upload|search|filter|book|send|receive|export|manage|cancel|update|share|submit|pay|remove|compare|select|review|print|schedule)\s+\S/i.test(a))) continue;
+    const actor = (list[1] || list[2]).toLowerCase();
+    rows = rows.filter(i => {
+      if (!i.quote || !quote.includes(i.quote)) return true;
+      if (i.status !== "Confirmed") return !/^(Context to check|Scope needs review)$/.test(i.text);
+      return /\b(?:online store|website|application|platform|app)\b/i.test(i.text) && !store;
+    });
+    if (store) {
+      // Preserve additional scope in combined items, but shorten a shopping-only parent.
+      rows = rows.map(i => {
+        if (!i.task || !/online store/i.test(i.text)) return i;
+        const parts = i.text.split(/\s+(?:with|including|featuring)\s+/i);
+        if (parts.length !== 2 || !/^(?:(?:product browsing|browsing|shopping cart|cart functionality|cart|user accounts?|account creation|order tracking|and)[,. ]*)+$/i.test(parts[1])) return i;
+        return task(parts[0] + ".", store);
+      });
+      if (!rows.some(i => i.task && /online store/i.test(i.text)))
+        rows.push(task("Build an online store.", store));
+    }
+    for (const action of actions) {
+      const text = `Let ${actor} ${action}.`;
+      if (!rows.some(i => i.task && i.text === text)) rows.push(task(text, quote));
+    }
+  }
+  return rows;
 }

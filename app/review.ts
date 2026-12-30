@@ -176,7 +176,7 @@ export function review(source: string): Item[] {
   ] as const;
   for (const [text, question, missing] of gaps)
     if (missing) add({ text, question });
-  return items.sort((a, b) => priority(a) - priority(b));
+  return reconcile(source, items).sort((a, b) => priority(a) - priority(b));
 }
 function priority(i: Item) {
   if (i.status === "Confirmed") return 0;
@@ -188,4 +188,41 @@ function priority(i: Item) {
   )
     return 2;
   return i.status === "Missing" ? 3 : 4;
+}
+
+// Apply after extraction, before user edits. Keep each original sentence as evidence.
+export function reconcile(source: string, rows: Item[]): Item[] {
+  let result = [...rows];
+  const lines = source.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+  function issue(quote: string, text: string, question: string, ratings: number[], topic: RegExp) {
+    result = result.filter(i => {
+      if (i.task) return true;
+      if (i.quote && !quote.includes(i.quote) && !i.quote.includes(quote)) return true;
+      return !(topic.test(i.text) || (i.quote === quote && /^(Scope needs review|Context to check)$/.test(i.text)));
+    });
+    result.push({...blank(), status:"Unclear", quote, text, question, ratings});
+  }
+  for (const line of lines) {
+    const money = [...line.matchAll(/(₹|\$|€|£|INR|USD)\s*(\d[\d,]*(?:\.\d+)?)\b/gi)];
+    if (money.length === 2 && /\bbudget\b/i.test(line) &&
+        !/\b(k|lakh|crore|million|monthly|annual|per|remaining)\b/i.test(line)) {
+      const [a,b] = money;
+      const between = line.slice(a.index! + a[0].length, b.index);
+      if (a[1].toUpperCase() === b[1].toUpperCase() &&
+          Number(a[2].replaceAll(",","")) > Number(b[2].replaceAll(",","")) &&
+          /\bbudget\b/i.test(line.slice(0,a.index)) &&
+          /(?:cannot spend more than|can['’]t spend more than|cannot exceed|capped at|hard (?:cap|limit) (?:is|of)|maximum (?:is|of))\s*$/i.test(between)) {
+        issue(line, `Stated budget of ${a[0]} exceeds the ${b[0]} cap`,
+          `Should we plan around the ${b[0]} cap, and what does the ${a[0]} figure cover?`,
+          [4,5,5,4], /budget|spend|cap\b|cost ceiling|₹|\$|€|£/i);
+      }
+    }
+    const target = line.match(/\bwithin\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:business\s+)?(?:days?|weeks?|months?)\b/i);
+    if (target && /\bno (?:strict|fixed|firm|hard) deadline\b/i.test(line)) {
+      issue(line, `Target of ${target[0].replace(/^within\s+/i,"")} with no firm deadline`,
+        `You’d like delivery ${target[0]}. How much flexibility is there if we need more time?`,
+        [3,2,3,5], /deadline|timeline|timeframe|delivery (date|target)|launch (date|target)|schedule|\b(?:days?|weeks?|months?)\b/i);
+    }
+  }
+  return result;
 }
